@@ -1,0 +1,6 @@
+{
+  "name": "ArchPulse",
+  "description": "Mobile-first Arch Linux desktop orchestrator, Ollama AI bridge, Linux command brain, and high-precision Drop Bot with Needle mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

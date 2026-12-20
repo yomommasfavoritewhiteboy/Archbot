@@ -1,0 +1,21 @@
+{
+	"appId": "dev.archpulse.app",
+	"appName": "ArchPulse",
+	"webDir": "dist",
+	"bundledWebRuntime": false,
+	"server": {
+		"androidScheme": "https",
+		"cleartext": false
+	},
+	"android": {
+		"allowMixedContent": false,
+		"backgroundColor": "#090B0E"
+	},
+	"plugins": {
+		"StatusBar": {
+			"style": "DARK",
+			"backgroundColor": "#090B0E",
+			"overlaysWebView": false
+		}
+	}
+}

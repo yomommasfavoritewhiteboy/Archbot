@@ -1,0 +1,13 @@
+# Maintainer: ArchPulse
+pkgname=archpulse-desktop
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="ArchPulse native Linux desktop client, Ollama bridge, and Drop Bot controller"
+arch=('x86_64' 'aarch64')
+license=('Apache-2.0')
+depends=('python' 'python-websockets' 'lm_sensors' 'ydotool' 'openssh' 'nodejs')
+optdepends=('ollama: local LLM inference on desktop GPU' 'tailscale: encrypted mesh VPN')
+
+package() {
+  install -Dm755 "$startdir/scripts/build-linux-app.sh" "$pkgdir/usr/bin/archpulse-launcher"
+}
