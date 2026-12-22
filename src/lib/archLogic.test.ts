@@ -314,3 +314,105 @@ test('oneLineInstaller sanitizes inputs, rejects shell injection, auto-embeds Ed
   assert.ok(apkCmd.includes('adb install -r'));
 });
 
+test('customModels sanitizes paths/names, validates GGUF headers, and builds safe Ollama commands', async () => {
+  const {
+    buildOllamaCreateCommand,
+    buildScpModelUploadCommand,
+    generateModelfileFromGguf,
+    parseGgufHeader,
+    sanitizeDesktopModelPath,
+    sanitizeModelFileName,
+    sanitizeOllamaModelName,
+    suggestModelNameFromFilename,
+  } = await import('./customModels');
+
+  assert.equal(sanitizeOllamaModelName('My Model;rm -rf /'), 'my-model-rm--rf');
+  assert.equal(sanitizeModelFileName('../../evil;name.gguf'), 'evil_name.gguf');
+  assert.equal(sanitizeDesktopModelPath('~/models/../../etc/passwd', 'fallback.gguf'), '~/models/etc/passwd');
+  assert.equal(suggestModelNameFromFilename('Qwen2.5-Coder-7B-Q4.gguf'), 'qwen2.5-coder-7b-q4:local');
+
+  const validBuf = new ArrayBuffer(8);
+  const validView = new DataView(validBuf);
+  validView.setUint8(0, 'G'.charCodeAt(0));
+  validView.setUint8(1, 'G'.charCodeAt(0));
+  validView.setUint8(2, 'U'.charCodeAt(0));
+  validView.setUint8(3, 'F'.charCodeAt(0));
+  validView.setUint32(4, 3, true);
+  assert.deepEqual(parseGgufHeader(validBuf), { valid: true, version: 3 });
+
+  const invalidBuf = new ArrayBuffer(8);
+  assert.deepEqual(parseGgufHeader(invalidBuf), { valid: false, version: null });
+
+  const mf = generateModelfileFromGguf('~/models/qwen.gguf');
+  assert.ok(mf.includes('FROM ~/models/qwen.gguf'));
+  assert.ok(buildOllamaCreateCommand('qwen:local', '~/models/qwen.Modelfile').startsWith('ollama create qwen:local -f '));
+  const scp = buildScpModelUploadCommand({
+    localFileName: 'qwen;bad.gguf',
+    sshUser: 'archuser',
+    archHost: '100.84.12.9',
+    sshPort: 2222,
+    desktopPath: '~/models/qwen.gguf',
+  });
+  assert.ok(scp.includes('-P 2222'));
+  assert.ok(!scp.includes(';'));
+});
+
+test('aiToolsCatalog provides 90+ unique benign AI tools with working filters and zero offensive entries', async () => {
+  const { AI_TOOLS_CATALOG, searchAiTools } = await import('./aiToolsCatalog');
+  assert.ok(AI_TOOLS_CATALOG.length >= 90);
+  const ids = new Set(AI_TOOLS_CATALOG.map((t) => t.id));
+  assert.equal(ids.size, AI_TOOLS_CATALOG.length);
+
+  const blob = JSON.stringify(AI_TOOLS_CATALOG).toLowerCase();
+  assert.ok(!blob.includes('aircrack'));
+  assert.ok(!blob.includes('wordlist'));
+  assert.ok(!blob.includes('ghidra'));
+  assert.ok(!blob.includes('metasploit'));
+
+  const ollamaHits = searchAiTools('', 'All', true);
+  assert.ok(ollamaHits.length >= 15);
+  assert.ok(ollamaHits.every((t) => t.ollamaCompatible));
+
+  const codeHits = searchAiTools('aider', 'Coding Agents & CLI', false);
+  assert.ok(codeHits.length >= 1);
+  assert.ok(codeHits.every((t) => t.category === 'Coding Agents & CLI'));
+});
+
+test('ollamaDecisionEngine recommends Needle mode for parry cues and Standard for loot loops', async () => {
+  const { buildOllamaDecisionPrompt, evaluateOllamaDropDecision } = await import(
+    './ollamaDecisionEngine'
+  );
+  const parryProfile = DEFAULT_DROP_PROFILES.find((p) => p.id === 'needle-parry-frame')!;
+  const lootProfile = DEFAULT_DROP_PROFILES.find((p) => p.id === 'loot-drop-cycle')!;
+
+  const needleDecision = evaluateOllamaDropDecision({
+    model: 'qwen2.5-coder:14b',
+    cue: 'Tight boss parry telegraph window',
+    profile: parryProfile,
+    targetFps: 144,
+    currentNeedle: false,
+  });
+  assert.equal(needleDecision.recommendedMode, 'needle');
+  assert.ok(needleDecision.confidence >= 0.9);
+  assert.ok(needleDecision.ydotoolCommand.includes('ydotool'));
+
+  const lootDecision = evaluateOllamaDropDecision({
+    model: 'qwen2.5-coder:14b',
+    cue: 'Relaxed chest loot farm loop',
+    profile: lootProfile,
+    targetFps: 60,
+    currentNeedle: true,
+  });
+  assert.equal(lootDecision.recommendedMode, 'standard');
+  assert.ok(lootDecision.intervalMs >= 120);
+
+  const prompt = buildOllamaDecisionPrompt({
+    model: 'qwen2.5-coder:14b',
+    cue: 'boss parry',
+    profile: parryProfile,
+    targetFps: 144,
+    currentNeedle: false,
+  });
+  assert.ok(prompt.includes('qwen2.5-coder:14b'));
+  assert.ok(prompt.includes('144 Hz'));
+});

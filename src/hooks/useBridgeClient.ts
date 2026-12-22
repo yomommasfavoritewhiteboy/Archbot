@@ -19,6 +19,16 @@ import {
   executeSandboxCommandOnState,
   getLiveSensorsSnapshotFromState,
 } from '../lib/localSandboxEngine';
+import {
+  buildCustomModelRegistrationScript,
+  sanitizeOllamaModelName,
+  type CustomLocalModel,
+} from '../lib/customModels';
+import {
+  evaluateOllamaDropDecision,
+  type OllamaDropDecision,
+} from '../lib/ollamaDecisionEngine';
+import type { DropProfile } from '../lib/archCommands';
 import { isAndroidNativeApp, triggerHapticImpact } from '../lib/nativeAndroid';
 
 export interface DesktopSensors {
@@ -127,6 +137,16 @@ export function useBridgeClient() {
   const [ollamaModel, setOllamaModel] = useState(() =>
     readStoredSetting('archpulse.ollamaModel', 'qwen2.5-coder:14b')
   );
+  const [customModels, setCustomModels] = useState<CustomLocalModel[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('archpulse.customModels');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as CustomLocalModel[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [connectionState, setConnectionState] = useState<'sandbox' | 'connecting' | 'connected' | 'error'>('sandbox');
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingCommandApproval | null>(null);
@@ -648,6 +668,141 @@ export function useBridgeClient() {
     [compactProtocol, pairingToken, transportMode]
   );
 
+  const persistCustomModels = useCallback((next: CustomLocalModel[]) => {
+    setCustomModels(next);
+    try {
+      window.localStorage.setItem('archpulse.customModels', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const addCustomModel = useCallback(
+    (model: CustomLocalModel) => {
+      const safeModel = { ...model, name: sanitizeOllamaModelName(model.name) };
+      persistCustomModels([
+        safeModel,
+        ...customModels.filter((m) => m.name !== safeModel.name && m.id !== safeModel.id),
+      ]);
+      setOllamaModel(safeModel.name);
+      void triggerHapticImpact('light');
+    },
+    [customModels, persistCustomModels]
+  );
+
+  const removeCustomModel = useCallback(
+    (id: string) => {
+      const next = customModels.filter((m) => m.id !== id);
+      persistCustomModels(next);
+      void triggerHapticImpact('light');
+    },
+    [customModels, persistCustomModels]
+  );
+
+  const registerCustomModelInOllama = useCallback(
+    async (model: CustomLocalModel): Promise<{ ok: boolean; message: string }> => {
+      const safeName = sanitizeOllamaModelName(model.name);
+      const script = buildCustomModelRegistrationScript({
+        name: safeName,
+        desktopPath: model.desktopPath,
+        modelfileContent: model.modelfileContent,
+      });
+
+      if (transportMode !== 'sandbox' && wsRef.current?.readyState === WebSocket.OPEN) {
+        await executeCommand(script, true);
+        const updated = customModels.some((m) => m.id === model.id)
+          ? customModels.map((m) =>
+              m.id === model.id ? { ...m, name: safeName, registeredInOllama: true } : m
+            )
+          : [{ ...model, name: safeName, registeredInOllama: true }, ...customModels];
+        persistCustomModels(updated);
+        setOllamaModel(safeName);
+        return { ok: true, message: `Dispatched Modelfile & ollama create for ${safeName} over encrypted bridge.` };
+      }
+
+      if (!isAndroidNativeApp()) {
+        try {
+          const res = await fetch('/api/sandbox/custom-models', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: safeName,
+              sourceType: model.sourceType,
+              desktopPath: model.desktopPath,
+              fileName: model.fileName,
+            }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.sensors) setSensors(data.sensors as DesktopSensors);
+          }
+        } catch {
+          // fallback locally
+        }
+      }
+
+      localSandboxRef.current.ollamaLoadedModel = safeName;
+      setSensors(getLiveSensorsSnapshotFromState(localSandboxRef.current));
+      const updated = customModels.some((m) => m.id === model.id)
+        ? customModels.map((m) =>
+            m.id === model.id ? { ...m, name: safeName, registeredInOllama: true } : m
+          )
+        : [{ ...model, name: safeName, registeredInOllama: true }, ...customModels];
+      persistCustomModels(updated);
+      setOllamaModel(safeName);
+      void triggerHapticImpact('medium');
+      return {
+        ok: true,
+        message:
+          model.sourceType === 'gguf'
+            ? `Staged ${safeName} in sandbox. Upload the .gguf binary via the scp command below, then run ollama create on Arch.`
+            : `Registered ${safeName} in sandbox and selected as active Ollama model.`,
+      };
+    },
+    [customModels, executeCommand, persistCustomModels, transportMode]
+  );
+
+  const runOllamaDropDecision = useCallback(
+    async (params: {
+      cue: string;
+      profile: DropProfile;
+      targetFps: 60 | 120 | 144 | 240;
+      currentNeedle: boolean;
+    }): Promise<OllamaDropDecision> => {
+      void triggerHapticImpact('light');
+      if (!isAndroidNativeApp()) {
+        try {
+          const res = await fetch('/api/sandbox/ollama-decision', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: ollamaModel,
+              cue: params.cue,
+              profile: params.profile,
+              targetFps: params.targetFps,
+              currentNeedle: params.currentNeedle,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as OllamaDropDecision;
+            return data;
+          }
+        } catch {
+          // fall back to local decision advisor
+        }
+      }
+      return evaluateOllamaDropDecision({
+        model: ollamaModel,
+        cue: params.cue,
+        profile: params.profile,
+        targetFps: params.targetFps,
+        currentNeedle: params.currentNeedle,
+        source: transportMode !== 'sandbox' && connectionState === 'connected' ? 'ollama' : 'sandbox',
+      });
+    },
+    [connectionState, ollamaModel, transportMode]
+  );
+
   const regenerateToken = useCallback(() => {
     setPairingToken(generateRandomToken());
   }, []);
@@ -663,6 +818,11 @@ export function useBridgeClient() {
     setCompactProtocol,
     ollamaModel,
     setOllamaModel,
+    customModels,
+    addCustomModel,
+    removeCustomModel,
+    registerCustomModelInOllama,
+    runOllamaDropDecision,
     connectionState,
     connectionError,
     pendingApproval,

@@ -79,13 +79,18 @@ export default function App() {
             dropRunning={bridge.sensors.dropRunning}
             needleMode={bridge.sensors.needleMode}
             dropCycles={bridge.sensors.dropCycles}
+            ollamaModel={bridge.ollamaModel}
             onUpdateDropState={bridge.setDropState}
+            onRunOllamaDropDecision={bridge.runOllamaDropDecision}
             onStageAndRunCommand={handleStageAndRun}
           />
         )}
 
         {activeTab === 'commands' && (
-          <CommandMatrixView onStageCommand={handleStageCommand} />
+          <CommandMatrixView
+            onStageCommand={handleStageCommand}
+            onStageAndRunCommand={handleStageAndRun}
+          />
         )}
 
         {activeTab === 'bridge' && (
@@ -101,6 +106,10 @@ export default function App() {
             onChangeCompactProtocol={bridge.setCompactProtocol}
             ollamaModel={bridge.ollamaModel}
             onChangeOllamaModel={bridge.setOllamaModel}
+            customModels={bridge.customModels}
+            onAddCustomModel={bridge.addCustomModel}
+            onRemoveCustomModel={bridge.removeCustomModel}
+            onRegisterCustomModel={bridge.registerCustomModelInOllama}
             connectionState={bridge.connectionState}
             connectionError={bridge.connectionError}
             onConnectBridge={bridge.connectBridge}

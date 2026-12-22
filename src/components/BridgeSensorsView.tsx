@@ -1,19 +1,22 @@
-import { useMemo, useState } from 'react';
+import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Download,
+  FileUp,
   KeyRound,
   Lock,
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Trash2,
 } from 'lucide-react';
 import type { DesktopSensors } from '../hooks/useBridgeClient';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
   ANDROID_APK_BUILD_SCRIPT,
   CAPACITOR_CONFIG_JSON,
+  GITHUB_ANDROID_APK_WORKFLOW_YML,
 } from '../lib/androidPackaging';
 import {
   generateArchDaemonPython,
@@ -26,6 +29,20 @@ import {
   validateBridgeEndpoint,
   type BridgeTransportMode,
 } from '../lib/bridgeProtocol';
+import {
+  buildOllamaCreateCommand,
+  buildScpModelUploadCommand,
+  formatBytesCompact,
+  generateModelfileFromGguf,
+  GGUF_HEADER_SLICE_BYTES,
+  MAX_MODELFILE_PREVIEW_BYTES,
+  parseGgufHeader,
+  sanitizeDesktopModelPath,
+  sanitizeModelFileName,
+  sanitizeOllamaModelName,
+  suggestModelNameFromFilename,
+  type CustomLocalModel,
+} from '../lib/customModels';
 import {
   buildAndroidApkOneLineCommand,
   buildOneLineCommand,
@@ -58,6 +75,10 @@ interface BridgeSensorsViewProps {
   onChangeCompactProtocol: (compact: boolean) => void;
   ollamaModel: string;
   onChangeOllamaModel: (model: string) => void;
+  customModels: CustomLocalModel[];
+  onAddCustomModel: (model: CustomLocalModel) => void;
+  onRemoveCustomModel: (id: string) => void;
+  onRegisterCustomModel: (model: CustomLocalModel) => Promise<{ ok: boolean; message: string }>;
   connectionState: 'sandbox' | 'connecting' | 'connected' | 'error';
   connectionError: string | null;
   onConnectBridge: (mode: BridgeTransportMode, url: string) => Promise<void>;
@@ -84,6 +105,10 @@ export function BridgeSensorsView({
   onChangeCompactProtocol,
   ollamaModel,
   onChangeOllamaModel,
+  customModels,
+  onAddCustomModel,
+  onRemoveCustomModel,
+  onRegisterCustomModel,
   connectionState,
   connectionError,
   onConnectBridge,
@@ -105,6 +130,69 @@ export function BridgeSensorsView({
   const [generatedKeypair, setGeneratedKeypair] = useState<GeneratedSshKeypair | null>(null);
   const [isGeneratingKey, setIsGeneratingKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const modelFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingModel, setPendingModel] = useState<{
+    sourceType: 'gguf' | 'modelfile';
+    fileName: string;
+    sizeBytes: number;
+    name: string;
+    desktopPath: string;
+    modelfileContent: string;
+    ggufVersion: number | null;
+    ggufValid: boolean | null;
+    truncated: boolean;
+  } | null>(null);
+  const [modelFeedback, setModelFeedback] = useState<string | null>(null);
+  const [isRegisteringModel, setIsRegisteringModel] = useState(false);
+  const [apkStatus, setApkStatus] = useState<{
+    checked: boolean;
+    available: boolean;
+    filename: string | null;
+    sizeBytes: number;
+    downloadUrl: string | null;
+    sha256: string | null;
+    minSdk: number | null;
+    targetSdk: number | null;
+    reason: string;
+  }>({
+    checked: false,
+    available: false,
+    filename: null,
+    sizeBytes: 0,
+    downloadUrl: null,
+    sha256: null,
+    minSdk: null,
+    targetSdk: null,
+    reason: '',
+  });
+
+  useEffect(() => {
+    if (isAndroidNativeApp()) return;
+    let cancelled = false;
+    fetch('/api/android/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          setApkStatus({
+            checked: true,
+            available: Boolean(data.available),
+            filename: typeof data.filename === 'string' ? data.filename : null,
+            sizeBytes: typeof data.sizeBytes === 'number' ? data.sizeBytes : 0,
+            downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : null,
+            sha256: typeof data.sha256 === 'string' ? data.sha256 : null,
+            minSdk: typeof data.minSdk === 'number' ? data.minSdk : null,
+            targetSdk: typeof data.targetSdk === 'number' ? data.targetSdk : null,
+            reason: typeof data.reason === 'string' ? data.reason : '',
+          });
+        }
+      })
+      .catch(() => {
+        // Offline or static runtime
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const sshCommand = useMemo(
     () =>
@@ -287,6 +375,109 @@ export function BridgeSensorsView({
       // ignore
     }
   };
+
+  const handleSelectModelFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setModelFeedback(null);
+
+    const safeFileName = sanitizeModelFileName(file.name);
+    const suggestedName = suggestModelNameFromFilename(safeFileName);
+    const isGguf = safeFileName.toLowerCase().endsWith('.gguf');
+
+    if (isGguf) {
+      const headerBuffer = await file.slice(0, GGUF_HEADER_SLICE_BYTES).arrayBuffer();
+      const parsed = parseGgufHeader(headerBuffer);
+      const desktopPath = sanitizeDesktopModelPath(`~/models/${safeFileName}`, safeFileName);
+      setPendingModel({
+        sourceType: 'gguf',
+        fileName: safeFileName,
+        sizeBytes: file.size,
+        name: suggestedName,
+        desktopPath,
+        modelfileContent: generateModelfileFromGguf(desktopPath),
+        ggufVersion: parsed.version,
+        ggufValid: parsed.valid,
+        truncated: false,
+      });
+      if (!parsed.valid) {
+        setModelFeedback('Header warning: first 4 bytes did not match GGUF magic. Verify the file before uploading.');
+      }
+      return;
+    }
+
+    const truncated = file.size > MAX_MODELFILE_PREVIEW_BYTES;
+    const text = await file.slice(0, MAX_MODELFILE_PREVIEW_BYTES).text();
+    const desktopPath = sanitizeDesktopModelPath(`~/models/${safeFileName}`, safeFileName);
+    setPendingModel({
+      sourceType: 'modelfile',
+      fileName: safeFileName,
+      sizeBytes: file.size,
+      name: suggestedName,
+      desktopPath,
+      modelfileContent: text,
+      ggufVersion: null,
+      ggufValid: null,
+      truncated,
+    });
+    if (truncated) {
+      setModelFeedback(`Preview capped at ${formatBytesCompact(MAX_MODELFILE_PREVIEW_BYTES)} for safety.`);
+    }
+  };
+
+  const buildCustomModelFromPending = (): CustomLocalModel | null => {
+    if (!pendingModel) return null;
+    const safeName = sanitizeOllamaModelName(pendingModel.name);
+    const safeDesktopPath = sanitizeDesktopModelPath(pendingModel.desktopPath, pendingModel.fileName);
+    return {
+      id: `cm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: safeName,
+      sourceType: pendingModel.sourceType,
+      fileName: pendingModel.fileName,
+      sizeBytes: pendingModel.sizeBytes,
+      desktopPath: safeDesktopPath,
+      modelfileContent: pendingModel.modelfileContent,
+      ggufVersion: pendingModel.ggufVersion,
+      ggufValid: pendingModel.ggufValid,
+      registeredInOllama: false,
+      addedAt: new Date().toISOString(),
+    };
+  };
+
+  const handleSavePendingLocal = () => {
+    const model = buildCustomModelFromPending();
+    if (!model) return;
+    onAddCustomModel(model);
+    setPendingModel(null);
+    setModelFeedback(`Saved ${model.name} locally and set it as the active Ollama model.`);
+  };
+
+  const handleRegisterPendingInOllama = async () => {
+    const model = buildCustomModelFromPending();
+    if (!model) return;
+    setIsRegisteringModel(true);
+    try {
+      const res = await onRegisterCustomModel(model);
+      setPendingModel(null);
+      setModelFeedback(res.message);
+    } finally {
+      setIsRegisteringModel(false);
+    }
+  };
+
+  const allModelOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const m of [...OLLAMA_PRESETS, ...customModels.map((c) => c.name), ollamaModel]) {
+      const trimmed = m.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        list.push(trimmed);
+      }
+    }
+    return list;
+  }, [customModels, ollamaModel]);
 
   const downloadFile = (filename: string, content: string) => {
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -476,6 +667,49 @@ export function BridgeSensorsView({
           </div>
         )}
 
+        {installTab === 'android' && apkStatus.available && apkStatus.downloadUrl && (
+          <div className="rounded-lg border border-sky-500/40 bg-[#090B0E] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="text-sm font-semibold text-slate-50 break-all">
+                {apkStatus.filename ?? 'archpulse-debug.apk'}
+              </div>
+              <div className="text-xs font-mono text-slate-300 tabular-nums">
+                {(apkStatus.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+                {apkStatus.minSdk ? ` · minSdk ${apkStatus.minSdk}` : ''}
+                {apkStatus.targetSdk ? ` · targetSdk ${apkStatus.targetSdk}` : ''}
+                {' · dev.archpulse.app'}
+              </div>
+              {apkStatus.sha256 && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <span className="text-[11px] font-mono text-slate-400 break-all">
+                    SHA-256: {apkStatus.sha256.slice(0, 16)}…{apkStatus.sha256.slice(-12)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('apk-sha256', apkStatus.sha256 ?? '')}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300 whitespace-nowrap"
+                  >
+                    {copiedKey === 'apk-sha256' ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedKey === 'apk-sha256' ? 'Copied' : 'Copy SHA-256'}
+                  </button>
+                </div>
+              )}
+            </div>
+            <a
+              href={apkStatus.downloadUrl}
+              download={apkStatus.filename ?? 'archpulse-debug.apk'}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap shrink-0 min-h-[44px]"
+            >
+              <Download className="h-4 w-4" />
+              Download APK
+            </a>
+          </div>
+        )}
+
         <pre className="rounded-lg border border-slate-800 bg-[#090B0E] px-3.5 py-3 font-mono text-xs text-sky-200 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
           {activeOneLineCommand}
         </pre>
@@ -646,22 +880,229 @@ export function BridgeSensorsView({
               />
             </div>
 
-            <div>
-              <label htmlFor="ollama-model-select" className="block text-xs text-slate-400 mb-1">
-                Active Desktop Ollama Model
-              </label>
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="ollama-model-select" className="block text-xs text-slate-400">
+                  Active Desktop Ollama Model
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={modelFileInputRef}
+                    type="file"
+                    accept=".gguf,.modelfile,.txt,*"
+                    onChange={(e) => void handleSelectModelFile(e)}
+                    className="hidden"
+                    aria-label="Load custom GGUF or Modelfile from device"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => modelFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090B0E] px-3 py-1.5 text-xs font-medium text-sky-300 hover:border-sky-400 whitespace-nowrap min-h-[36px]"
+                  >
+                    <FileUp className="h-3.5 w-3.5" />
+                    Load Model File
+                  </button>
+                </div>
+              </div>
               <select
                 id="ollama-model-select"
                 value={ollamaModel}
                 onChange={(e) => onChangeOllamaModel(e.target.value)}
                 className="w-full rounded-lg border border-slate-700/80 bg-[#090B0E] px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none min-h-[42px]"
               >
-                {OLLAMA_PRESETS.map((m) => (
+                {allModelOptions.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
                 ))}
               </select>
+
+              {modelFeedback && (
+                <p className="text-xs text-emerald-400 leading-relaxed">{modelFeedback}</p>
+              )}
+
+              {pendingModel && (
+                <div className="rounded-lg border border-sky-500/40 bg-[#090B0E] p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-slate-100 break-all">
+                      {pendingModel.fileName} · {formatBytesCompact(pendingModel.sizeBytes)}
+                    </div>
+                    <span
+                      className={`text-[11px] font-mono ${
+                        pendingModel.sourceType === 'gguf'
+                          ? pendingModel.ggufValid
+                            ? 'text-emerald-400'
+                            : 'text-amber-400'
+                          : 'text-sky-400'
+                      }`}
+                    >
+                      {pendingModel.sourceType === 'gguf'
+                        ? pendingModel.ggufValid
+                          ? `GGUF v${pendingModel.ggufVersion} valid`
+                          : 'GGUF header unverified'
+                        : pendingModel.truncated
+                          ? 'Modelfile (256 KB preview)'
+                          : 'Modelfile'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="custom-model-name" className="block text-[11px] text-slate-400 mb-1">
+                        Ollama Model Name
+                      </label>
+                      <input
+                        id="custom-model-name"
+                        type="text"
+                        value={pendingModel.name}
+                        onChange={(e) =>
+                          setPendingModel({ ...pendingModel, name: e.target.value })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#11151B] px-2.5 py-2 font-mono text-xs text-slate-100 min-h-[38px]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="custom-model-path" className="block text-[11px] text-slate-400 mb-1">
+                        Desktop Path on Arch
+                      </label>
+                      <input
+                        id="custom-model-path"
+                        type="text"
+                        value={pendingModel.desktopPath}
+                        onChange={(e) => {
+                          const nextPath = e.target.value;
+                          setPendingModel({
+                            ...pendingModel,
+                            desktopPath: nextPath,
+                            modelfileContent:
+                              pendingModel.sourceType === 'gguf'
+                                ? generateModelfileFromGguf(nextPath)
+                                : pendingModel.modelfileContent,
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-[#11151B] px-2.5 py-2 font-mono text-xs text-slate-100 min-h-[38px]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="custom-modelfile-text" className="block text-[11px] text-slate-400 mb-1">
+                      Modelfile Recipe (Plain Text)
+                    </label>
+                    <textarea
+                      id="custom-modelfile-text"
+                      rows={4}
+                      value={pendingModel.modelfileContent}
+                      onChange={(e) =>
+                        setPendingModel({ ...pendingModel, modelfileContent: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-[#11151B] px-2.5 py-2 font-mono text-[11px] text-slate-200 leading-relaxed"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSavePendingLocal}
+                      className="rounded-lg bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 min-h-[40px]"
+                    >
+                      Save &amp; Use Locally
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRegisteringModel}
+                      onClick={() => void handleRegisterPendingInOllama()}
+                      className="rounded-lg border border-sky-400/70 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 min-h-[40px]"
+                    >
+                      {isRegisteringModel ? 'Registering...' : 'Stage & Register in Ollama'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingModel(null)}
+                      className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-slate-200 min-h-[40px]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {customModels.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <div className="text-[11px] text-slate-400">Saved Custom Models ({customModels.length})</div>
+                  {customModels.map((cm) => {
+                    const scpCmd = buildScpModelUploadCommand({
+                      localFileName: cm.fileName,
+                      sshUser,
+                      archHost,
+                      sshPort,
+                      desktopPath: cm.desktopPath,
+                      identityFile,
+                    });
+                    const slug = cm.name.replace(/[^a-z0-9_-]/g, '_');
+                    const createCmd = buildOllamaCreateCommand(cm.name, `~/models/${slug}.Modelfile`);
+                    return (
+                      <div
+                        key={cm.id}
+                        className="rounded-lg border border-slate-800 bg-[#090B0E] px-3 py-2.5 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-mono text-xs text-slate-100 break-all">{cm.name}</div>
+                            <div className="text-[11px] text-slate-400 break-all">
+                              {cm.sourceType.toUpperCase()} · {formatBytesCompact(cm.sizeBytes)}
+                              {cm.registeredInOllama ? ' · Registered' : ' · Local only'}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onChangeOllamaModel(cm.name)}
+                              className="rounded border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:border-sky-400 min-h-[32px]"
+                            >
+                              Use
+                            </button>
+                            {cm.sourceType === 'gguf' && (
+                              <button
+                                type="button"
+                                onClick={() => void copyText(`scp-${cm.id}`, scpCmd)}
+                                className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:border-slate-500 min-h-[32px]"
+                              >
+                                {copiedKey === `scp-${cm.id}` ? 'Copied scp' : 'Copy scp'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void copyText(`create-${cm.id}`, createCmd)}
+                              className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:border-slate-500 min-h-[32px]"
+                            >
+                              {copiedKey === `create-${cm.id}` ? 'Copied' : 'Copy ollama create'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await onRegisterCustomModel(cm);
+                                setModelFeedback(res.message);
+                              }}
+                              className="rounded border border-sky-500/50 px-2.5 py-1 text-[11px] text-sky-300 hover:bg-sky-500/10 min-h-[32px]"
+                            >
+                              Register
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onRemoveCustomModel(cm.id)}
+                              aria-label={`Remove ${cm.name}`}
+                              className="rounded border border-slate-800 p-1.5 text-slate-400 hover:text-red-400 min-h-[32px] min-w-[32px] inline-flex items-center justify-center"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <label className="inline-flex items-center gap-2 cursor-pointer text-xs text-slate-300 pt-1">
@@ -939,40 +1380,77 @@ export function BridgeSensorsView({
         </section>
       </div>
 
-      {/* Section 3: Native Android App Project (Capacitor + Gradle) */}
+      {/* Section 4: Native Android App Project (Capacitor + Gradle) */}
       <section className="rounded-xl border border-slate-800 bg-[#11151B] p-5 space-y-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
+        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+          <div className="space-y-1">
             <div className="text-xs text-slate-400">
               Runtime: <span className="font-mono text-sky-400">{getRuntimePlatformLabel()}</span> · App ID <span className="font-mono text-slate-300">dev.archpulse.app</span>
             </div>
-            <h2 className="text-base font-semibold text-slate-50 mt-0.5">Android App Project (Capacitor + Gradle APK)</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Native Android project generated in <span className="font-mono text-slate-300">android/</span> with offline execution fallback, dark status bar, haptics, and Termux SSH tunnel support.
+            <h2 className="text-base font-semibold text-slate-50">Android App Download (Capacitor + Gradle APK)</h2>
+            <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
+              {apkStatus.available && apkStatus.filename
+                ? `Compiled APK ready (${apkStatus.filename}, ${(apkStatus.sizeBytes / (1024 * 1024)).toFixed(2)} MB${apkStatus.minSdk ? `, minSdk ${apkStatus.minSdk}` : ''}${apkStatus.targetSdk ? `, targetSdk ${apkStatus.targetSdk}` : ''}). Download directly to your Android phone.`
+                : 'No precompiled .apk exists on this server yet. Download the ready-to-build Android project ZIP or push with the GitHub Actions workflow to get an installable app-debug.apk automatically.'}
             </p>
+            {apkStatus.available && apkStatus.sha256 && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400 break-all">
+                <span>SHA-256: {apkStatus.sha256}</span>
+              </div>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {apkStatus.available && apkStatus.downloadUrl && (
+              <a
+                href={apkStatus.downloadUrl}
+                download={apkStatus.filename ?? 'archpulse-debug.apk'}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap min-h-[44px]"
+              >
+                <Download className="h-4 w-4" />
+                Download APK
+              </a>
+            )}
+            <a
+              href="/api/android/project.zip"
+              download="archpulse-android-project.zip"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2.5 text-xs font-semibold whitespace-nowrap min-h-[44px] ${
+                apkStatus.available
+                  ? 'border border-slate-700 bg-[#090B0E] text-slate-200 hover:border-slate-600'
+                  : 'bg-sky-500 text-slate-950 hover:bg-sky-400'
+              }`}
+            >
+              <Download className="h-4 w-4" />
+              Download Android Project (.zip)
+            </a>
             <button
               type="button"
-              onClick={() => downloadFile('capacitor.config.json', CAPACITOR_CONFIG_JSON)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090B0E] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap min-h-[40px]"
+              onClick={() => downloadFile('android-apk.yml', GITHUB_ANDROID_APK_WORKFLOW_YML)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090B0E] px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap min-h-[44px]"
             >
               <Download className="h-3.5 w-3.5" />
-              capacitor.config.json
+              Cloud APK Workflow (.yml)
             </button>
             <button
               type="button"
               onClick={() => downloadFile('build-android-apk.sh', ANDROID_APK_BUILD_SCRIPT)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap min-h-[40px]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090B0E] px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap min-h-[44px]"
             >
               <Download className="h-3.5 w-3.5" />
-              Download APK Build Script
+              build-android-apk.sh
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadFile('capacitor.config.json', CAPACITOR_CONFIG_JSON)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090B0E] px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap min-h-[44px]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              capacitor.config.json
             </button>
           </div>
         </div>
 
         <pre className="rounded-lg border border-slate-800 bg-[#090B0E] px-3.5 py-2.5 font-mono text-xs text-slate-300 whitespace-pre-wrap break-all leading-relaxed">
-          {`# Compile signed/debug Android APK on your Arch Linux box:\nsudo pacman -S --needed jdk17-openjdk && npm run android:build\n# On Android phone (Termux) to forward bridge into the APK:\npkg install openssh && ssh -N -L 8765:127.0.0.1:8765 -i ~/.ssh/id_ed25519_archpulse ${sshUser}@${archHost}`}
+          {`# Option A — Cloud APK (zero local Android SDK): push repo to GitHub -> Actions -> Build Android APK -> download ArchPulse-debug-apk\n# Option B — Build APK locally on Arch Linux:\nsudo pacman -S --needed nodejs npm jdk17-openjdk android-tools && npm install && npm run android:build\n# On Android phone (Termux) to forward bridge into the APK:\npkg install openssh && ssh -N -L 8765:127.0.0.1:8765 -i ~/.ssh/id_ed25519_archpulse ${sshUser}@${archHost}`}
         </pre>
       </section>
     </div>

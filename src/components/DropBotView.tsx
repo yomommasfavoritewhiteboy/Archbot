@@ -1,22 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Crosshair, Play, Square, Zap } from 'lucide-react';
+import { Brain, Crosshair, Play, Square, Zap } from 'lucide-react';
 import {
   buildDropSequenceTiming,
   DEFAULT_DROP_PROFILES,
   type DropMode,
   type DropProfile,
 } from '../lib/archCommands';
+import type { OllamaDropDecision } from '../lib/ollamaDecisionEngine';
 
 interface DropBotViewProps {
   dropRunning: boolean;
   needleMode: boolean;
   dropCycles: number;
+  ollamaModel: string;
   onUpdateDropState: (
     running: boolean,
     needle: boolean,
     profileId: string,
     intervalMs: number
   ) => Promise<void>;
+  onRunOllamaDropDecision: (params: {
+    cue: string;
+    profile: DropProfile;
+    targetFps: 60 | 120 | 144 | 240;
+    currentNeedle: boolean;
+  }) => Promise<OllamaDropDecision>;
   onStageAndRunCommand: (command: string) => void;
 }
 
@@ -26,7 +34,9 @@ export function DropBotView({
   dropRunning,
   needleMode,
   dropCycles,
+  ollamaModel,
   onUpdateDropState,
+  onRunOllamaDropDecision,
   onStageAndRunCommand,
 }: DropBotViewProps) {
   const [selectedProfileId, setSelectedProfileId] = useState(DEFAULT_DROP_PROFILES[0].id);
@@ -36,6 +46,9 @@ export function DropBotView({
     DEFAULT_DROP_PROFILES[0].keySequence.join(', ')
   );
   const [localNeedle, setLocalNeedle] = useState(needleMode);
+  const [decisionCue, setDecisionCue] = useState('Tight boss parry telegraph, 144Hz frame window');
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [lastDecision, setLastDecision] = useState<OllamaDropDecision | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -81,6 +94,32 @@ export function DropBotView({
 
   const handleToggleRun = async () => {
     await onUpdateDropState(!dropRunning, localNeedle, activeProfile.id, schedule.intervalMs);
+  };
+
+  const handleRunDecision = async () => {
+    setIsEvaluating(true);
+    try {
+      const res = await onRunOllamaDropDecision({
+        cue: decisionCue,
+        profile: activeProfile,
+        targetFps,
+        currentNeedle: localNeedle,
+      });
+      setLastDecision(res);
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  const handleApplyDecision = async () => {
+    if (!lastDecision) return;
+    const nextNeedle = lastDecision.recommendedMode === 'needle';
+    setLocalNeedle(nextNeedle);
+    setCustomIntervalMs(lastDecision.intervalMs);
+    setCustomSequenceText(lastDecision.keySequence.join(', '));
+    if (dropRunning) {
+      await onUpdateDropState(true, nextNeedle, activeProfile.id, lastDecision.intervalMs);
+    }
   };
 
   // Real-time lightweight frame-window cadence scope
@@ -259,6 +298,73 @@ export function DropBotView({
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Ollama AI Decision-Making Engine */}
+      <section className="rounded-xl border border-slate-800 bg-[#11151B] p-5 space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <div className="text-xs text-slate-400">
+              Engine: <span className="font-mono text-sky-400">{ollamaModel}</span> · Pattern Recognition &amp; Timing Advisor
+            </div>
+            <h2 className="text-base font-semibold text-slate-50 mt-0.5 flex items-center gap-2">
+              <Brain className="h-4 w-4 text-sky-400" />
+              Ollama Decision Engine
+            </h2>
+          </div>
+          <button
+            type="button"
+            disabled={isEvaluating}
+            onClick={() => void handleRunDecision()}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 whitespace-nowrap min-h-[44px]"
+          >
+            <Brain className="h-4 w-4" />
+            {isEvaluating ? 'Analyzing Pattern...' : 'Run Ollama Decision'}
+          </button>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-3">
+          <input
+            type="text"
+            aria-label="Game pattern cue for Ollama decision engine"
+            value={decisionCue}
+            onChange={(e) => setDecisionCue(e.target.value)}
+            placeholder="Describe cue: boss parry telegraph, fast dodge cancel, repeating loot drop..."
+            className="flex-1 rounded-lg border border-slate-700/80 bg-[#090B0E] px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none min-h-[44px]"
+          />
+          {lastDecision && (
+            <button
+              type="button"
+              onClick={() => void handleApplyDecision()}
+              className="rounded-lg border border-amber-500/60 bg-amber-500/15 px-4 py-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap min-h-[44px]"
+            >
+              Apply Decision ({lastDecision.recommendedMode === 'needle' ? 'Needle' : 'Standard'})
+            </button>
+          )}
+        </div>
+
+        {lastDecision && (
+          <div className="rounded-lg border border-slate-800 bg-[#090B0E] p-3.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-slate-300">
+                Recommended:{' '}
+                <strong
+                  className={
+                    lastDecision.recommendedMode === 'needle' ? 'text-amber-400' : 'text-sky-400'
+                  }
+                >
+                  {lastDecision.recommendedMode === 'needle' ? 'High-End Needle (1000 Hz)' : 'Standard (125 Hz)'}
+                </strong>{' '}
+                · <span className="font-mono tabular-nums">{lastDecision.intervalMs} ms</span> ·{' '}
+                <span className="font-mono">{lastDecision.keySequence.join(' → ')}</span>
+              </span>
+              <span className="font-mono text-emerald-400 tabular-nums">
+                {Math.round(lastDecision.confidence * 100)}% confidence · {lastDecision.source}
+              </span>
+            </div>
+            <p className="text-slate-400 leading-relaxed">{lastDecision.rationale}</p>
+          </div>
+        )}
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
